@@ -1,0 +1,108 @@
+import pdfplumber
+from sentence_transformers import SentenceTransformer
+import faiss
+import numpy as np
+from transformers import pipeline, AutoTokenizer
+import gradio as gr
+
+# --- Text Extraction and Cleaning ---
+def extract_text_from_pdf(pdf_path):
+    all_text = ""
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            text = page.extract_text()
+            if text:
+                cleaned_text = " ".join(text.split())
+                all_text += cleaned_text + " "
+    return all_text.strip()
+
+# --- Chunking ---
+def chunk_text(text, chunk_size=400, overlap=100):
+    words = text.split()
+    chunks = []
+    start = 0
+    while start < len(words):
+        end = min(start + chunk_size, len(words))
+        chunk = " ".join(words[start:end])
+        chunks.append(chunk)
+        start += chunk_size - overlap
+    return chunks
+
+# --- Build FAISS index ---
+def build_faiss_index(chunks, model):
+    embeddings = model.encode(chunks)
+    embedding_vectors = np.array(embeddings).astype('float32')
+    dimension = embedding_vectors.shape[1]
+    index = faiss.IndexFlatL2(dimension)
+    index.add(embedding_vectors)
+    return index, embeddings
+
+# --- Search ---
+def search_similar_chunks(question, index, chunks, model, k=10):
+    question_embedding = model.encode([question]).astype('float32')
+    distances, indices = index.search(question_embedding, k)
+    return [chunks[i] for i in indices[0]]
+
+# --- Answer ---
+# Load stronger QA model and tokenizer once globally
+qa_pipeline = pipeline(
+    "question-answering",
+    model="deepset/roberta-base-squad2",
+    tokenizer="deepset/roberta-base-squad2"
+)
+tokenizer = AutoTokenizer.from_pretrained("deepset/roberta-base-squad2")
+
+def answer_question(question, context_chunks, qa_pipeline, tokenizer, max_tokens=500):
+    filtered_chunks = []
+    for chunk in context_chunks:
+        tokens = tokenizer.tokenize(chunk)
+        if len(tokens) <= max_tokens:
+            filtered_chunks.append(chunk)
+        else:
+            truncated = tokenizer.convert_tokens_to_string(tokens[:max_tokens])
+            filtered_chunks.append(truncated)
+
+    best_answer = None
+    best_score = 0
+
+    for chunk in filtered_chunks:
+        result = qa_pipeline(question=question, context=chunk)
+        answer = result['answer']
+        score = result['score']
+
+        # Skip short answers with low confidence
+        if len(answer.split()) == 1 and score < 0.6:
+            continue
+
+        if score > best_score:
+            best_score = score
+            best_answer = answer
+
+    if best_answer is None:
+        return "Sorry, no confident answer found."
+
+    return best_answer
+
+# Load embedding model once globally
+model = SentenceTransformer('all-MiniLM-L6-v2')
+
+# --- Gradio interface function ---
+def answer_from_pdf(question, pdf_file):
+    text = extract_text_from_pdf(pdf_file.name)
+    if not text:
+        return "No text found in PDF."
+    chunks = chunk_text(text)
+    index, embeddings = build_faiss_index(chunks, model)
+    relevant_chunks = search_similar_chunks(question, index, chunks, model, k=10)
+    answer = answer_question(question, relevant_chunks, qa_pipeline, tokenizer)
+    return answer
+
+iface = gr.Interface(
+    fn=answer_from_pdf,
+    inputs=["text", "file"],
+    outputs="text",
+    title="StudyMate: PDF-Based Q&A"
+)
+
+if __name__ == "__main__":
+    iface.launch()
